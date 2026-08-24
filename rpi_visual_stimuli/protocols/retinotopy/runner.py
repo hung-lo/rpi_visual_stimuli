@@ -65,6 +65,7 @@ from ...core.session_outputs import (
     STIMULUS_MANIFEST_SCHEMA_VERSION,
     resolve_session_status,
     session_status_exit_code,
+    write_final_session_status,
     write_session_manifest,
 )
 from ...core.timestamps import utc_iso_now
@@ -855,7 +856,6 @@ def run(args: argparse.Namespace) -> int:
                 prestim_timing = display_raw_with_timing(screen, loaded_baseline)
                 gray_start_monotonic = time.monotonic()
                 prestim_start_monotonic_ns = int(gray_start_monotonic * 1_000_000_000)
-                prestim_end_monotonic_ns = time.monotonic_ns()
                 append_csv_row(
                     session.event_log_path,
                     {
@@ -935,6 +935,7 @@ def run(args: argparse.Namespace) -> int:
                         now_ns_fn=time.monotonic_ns,
                     ),
                 )
+                prestim_end_monotonic_ns = time.monotonic_ns()
                 append_csv_row(
                     session.event_log_path,
                     {
@@ -1271,7 +1272,7 @@ def run(args: argparse.Namespace) -> int:
                 "final_gray_elapsed_sec": None if final_gray_start_monotonic_ns is None or final_gray_end_monotonic_ns is None else max(0.0, (final_gray_end_monotonic_ns - final_gray_start_monotonic_ns) / 1_000_000_000.0),
             },
         )
-        write_session_manifest(
+        write_final_session_status(
             session,
             protocol=PROTOCOL_NAME,
             status=session_status,

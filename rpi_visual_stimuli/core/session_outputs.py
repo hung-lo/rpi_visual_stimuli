@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Optional
 
-from .metadata import atomic_write_json
+from .metadata import atomic_write_json, update_session_metadata
 
 
 SESSION_OUTPUT_SCHEMA_VERSION = 2
@@ -67,6 +67,7 @@ def build_session_manifest(
     status: str,
     camera_enabled: bool,
 ) -> dict[str, Any]:
+    video_manifest_path = session.video_directory / "video_manifest.json"
     return {
         "session_id": session.session_id,
         "mouse_id": session.mouse_id,
@@ -81,7 +82,11 @@ def build_session_manifest(
             "planned_sequence": _relative_path(session.session_root, session.planned_sequence_path),
             "event_log": _relative_path(session.session_root, session.event_log_path),
             "stimulus_manifest": _relative_path(session.session_root, session.stimulus_manifest_path),
-            "video_manifest": "video/video_manifest.json" if camera_enabled else None,
+            "video_manifest": (
+                _relative_path(session.session_root, video_manifest_path)
+                if camera_enabled and video_manifest_path.exists()
+                else None
+            ),
         },
     }
 
@@ -101,3 +106,21 @@ def write_session_manifest(
     )
     atomic_write_json(session.session_manifest_path, payload)
     return payload
+
+
+def write_final_session_status(
+    session,
+    *,
+    protocol: str,
+    status: str,
+    camera_enabled: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Persist one resolved final status consistently in both session outputs."""
+    metadata = update_session_metadata(session.metadata_path, session_status=status)
+    manifest = write_session_manifest(
+        session,
+        protocol=protocol,
+        status=status,
+        camera_enabled=camera_enabled,
+    )
+    return metadata, manifest

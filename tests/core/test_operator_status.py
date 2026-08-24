@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import unittest
 
-from rpi_visual_stimuli.core.operator_status import camera_recording_elapsed_sec
+from rpi_visual_stimuli.core.operator_status import (
+    camera_recording_elapsed_sec,
+    format_cleanup_status,
+)
 
 
 class OperatorStatusTests(unittest.TestCase):
@@ -21,3 +24,16 @@ class OperatorStatusTests(unittest.TestCase):
             ),
             60.0,
         )
+
+    def test_cleanup_stop_status_includes_elapsed_when_available(self):
+        self.assertEqual(
+            format_cleanup_status("camera_stop_confirmed"),
+            "REC stopped | camera stop confirmed",
+        )
+        self.assertEqual(
+            format_cleanup_status("camera_stop_confirmed", 60.0),
+            "REC stopped 00:01:00 | camera stop confirmed",
+        )
+        self.assertEqual(format_cleanup_status("raw_transfer_started"), "VIDEO | transferring/verifying raw...")
+        self.assertEqual(format_cleanup_status("conversion_started"), "VIDEO | converting/verifying MP4...")
+        self.assertEqual(format_cleanup_status("camera_data_secured"), "VIDEO | camera data secured")

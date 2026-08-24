@@ -96,13 +96,13 @@ def make_baseline_status_callback(
 
 def format_cleanup_status(stage: str, elapsed_sec: Optional[float] = None) -> str:
     if stage == "camera_stop_confirmed":
-        return "REC stopped | camera stop confirmed"
+        if elapsed_sec is None:
+            return "REC stopped | camera stop confirmed"
+        return f"REC stopped {format_clock_seconds(elapsed_sec)} | camera stop confirmed"
     if stage == "raw_transfer_started":
         return "VIDEO | transferring/verifying raw..."
     if stage == "conversion_started":
         return "VIDEO | converting/verifying MP4..."
     if stage == "camera_data_secured":
         return "VIDEO | camera data secured"
-    if elapsed_sec is None:
-        return stage
-    return f"REC stopped {format_clock_seconds(elapsed_sec)} | camera stop confirmed"
+    return stage
