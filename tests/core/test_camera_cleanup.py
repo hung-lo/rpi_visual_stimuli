@@ -148,3 +148,16 @@ class CameraCleanupTests(unittest.TestCase):
         sleep_mock.assert_not_called()
         self.assertEqual(result.settle_seconds, 3.0)
         self.assertTrue(result.convert_result.succeeded)
+
+    def test_stop_confirmation_monotonic_timestamp_is_captured_before_transfer(self):
+        with patch.object(camera_core, "stop_camera", return_value=_result(name="stop")), patch.object(
+            camera_core.time, "monotonic_ns", return_value=160_000_000_000
+        ), patch.object(camera_core, "fetch_camera", return_value=_result(name="fetch")), patch.object(
+            camera_core, "convert_camera", return_value=_result(name="convert")
+        ):
+            result = camera_core.stop_and_fetch_camera(
+                self.system_config.camera,
+                self.system_config.output_root,
+                settle_seconds=0.0,
+            )
+        self.assertEqual(result.camera_stop_confirmed_monotonic_ns, 160_000_000_000)

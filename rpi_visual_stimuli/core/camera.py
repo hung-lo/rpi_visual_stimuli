@@ -54,6 +54,7 @@ class CameraCleanupResult:
     remote_raw_cleanup_error: Optional[str] = None
     remote_raw_retained: Optional[bool] = None
     camera_data_secured: bool = False
+    camera_stop_confirmed_monotonic_ns: Optional[int] = None
 
 
 def manual_stop_fetch_command(repo_root: Optional[Union[str, Path]] = None) -> str:
@@ -334,6 +335,7 @@ def stop_and_fetch_camera(
     settle_seconds: float = 2.0,
     dry_run: bool = False,
     keep_source_files: bool = False,
+    status_callback=None,
 ) -> CameraCleanupResult:
     stop_result = None
     fetch_result = None
@@ -353,9 +355,14 @@ def stop_and_fetch_camera(
             cleanup_error=stop_result.stderr or stop_result.stdout or "camera stop failed",
             **_cleanup_integrity_fields(stop_result),
         )
+    stop_confirmed_monotonic_ns = time.monotonic_ns() if not dry_run else None
+    if status_callback is not None:
+        status_callback("camera_stop_confirmed")
     if not dry_run and settle_seconds > 0:
         time.sleep(settle_seconds)
     try:
+        if status_callback is not None:
+            status_callback("raw_transfer_started")
         fetch_result = fetch_camera(
             camera_config,
             local_output_root,
@@ -371,8 +378,11 @@ def stop_and_fetch_camera(
                 convert_result=None,
                 settle_seconds=float(settle_seconds),
                 cleanup_error=fetch_result.stderr or fetch_result.stdout or "camera fetch failed",
+                camera_stop_confirmed_monotonic_ns=stop_confirmed_monotonic_ns,
                 **_cleanup_integrity_fields(stop_result, fetch_result),
             )
+        if status_callback is not None:
+            status_callback("conversion_started")
         convert_result = convert_camera(
             camera_config,
             local_output_root,
@@ -390,6 +400,7 @@ def stop_and_fetch_camera(
                 if not convert_result.succeeded
                 else _archive_error(convert_result, stop_result, fetch_result, convert_result)
             ),
+            camera_stop_confirmed_monotonic_ns=stop_confirmed_monotonic_ns,
             **_cleanup_integrity_fields(stop_result, fetch_result, convert_result),
         )
     except Exception as exc:
@@ -399,5 +410,6 @@ def stop_and_fetch_camera(
             convert_result=convert_result,
             settle_seconds=float(settle_seconds),
             cleanup_error=f"{type(exc).__name__}: {exc}",
+            camera_stop_confirmed_monotonic_ns=stop_confirmed_monotonic_ns,
             **_cleanup_integrity_fields(stop_result, fetch_result, convert_result),
         )

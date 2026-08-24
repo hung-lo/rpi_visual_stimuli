@@ -57,6 +57,25 @@ class BaselineTests(unittest.TestCase):
         )
         self.assertEqual(result.end_reason, "timer_satisfied_during_preparation")
 
+    def test_status_callback_reports_elapsed_and_remaining_values(self):
+        clock = FakeClock(now=0.0)
+        snapshots = []
+        result = wait_for_prestimulus_gate(
+            requested_baseline_seconds=2.0,
+            minimum_gray_seconds=1.0,
+            baseline_start_monotonic=0.0,
+            gray_start_monotonic=0.0,
+            now_fn=clock.now,
+            sleep_fn=clock.sleep,
+            poll_interval_sec=0.5,
+            status_callback=snapshots.append,
+        )
+        self.assertTrue(snapshots)
+        self.assertEqual(snapshots[0]["baseline_elapsed_sec"], 0.0)
+        self.assertGreater(snapshots[-1]["baseline_elapsed_sec"], snapshots[0]["baseline_elapsed_sec"])
+        self.assertGreaterEqual(snapshots[0]["baseline_remaining_sec"], snapshots[-1]["baseline_remaining_sec"])
+        self.assertEqual(result.end_reason, "timer_elapsed")
+
     def test_user_override_still_waits_for_minimum_gray(self):
         clock = FakeClock(now=0.0)
         override = threading.Event()

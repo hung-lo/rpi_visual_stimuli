@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import unittest
 
-from rpi_visual_stimuli.core.progress import ProgressReporter, render_progress_line
+from rpi_visual_stimuli.core.progress import (
+    ProgressReporter,
+    StatusReporter,
+    render_progress_line,
+)
 
 
 class _FakeStream:
@@ -144,3 +148,22 @@ class ProgressTests(unittest.TestCase):
         self.assertIn("0/2", output)
         self.assertIn("2/2", output)
 
+    def test_status_reporter_throttles_non_tty_without_sleep(self):
+        stream = _FakeStream(interactive=False)
+        now = [0.0]
+        reporter = StatusReporter(stream=stream, clock_fn=lambda: now[0], non_tty_interval_sec=30.0)
+        self.assertTrue(reporter.update("first", phase="PRE"))
+        now[0] = 1.0
+        self.assertFalse(reporter.update("heartbeat", phase="PRE"))
+        now[0] = 30.0
+        self.assertTrue(reporter.update("heartbeat", phase="PRE"))
+        self.assertEqual(stream.joined(), "first\nheartbeat\n")
+
+    def test_status_reporter_phase_transition_forces_output_and_finish(self):
+        stream = _FakeStream(interactive=True)
+        reporter = StatusReporter(stream=stream, clock_fn=lambda: 0.0, tty_interval_sec=1.0)
+        self.assertTrue(reporter.update("PRE", phase="PRE"))
+        self.assertTrue(reporter.update("TASK", phase="TASK"))
+        reporter.finish()
+        self.assertTrue(stream.joined().endswith("\n"))
+        self.assertEqual(stream.joined().count("\n"), 1)

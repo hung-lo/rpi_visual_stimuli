@@ -137,12 +137,30 @@ def wait_for_prestimulus_gate(
     now_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
     poll_interval_sec: float = 0.05,
+    status_callback: Optional[Callable[[dict[str, object]], None]] = None,
 ) -> BaselineResult:
+    def report(now: float, *, override_requested: bool = False) -> None:
+        if status_callback is None:
+            return
+        baseline_elapsed = max(0.0, now - baseline_start_monotonic)
+        gray_elapsed = max(0.0, now - gray_start_monotonic)
+        status_callback(
+            {
+                "baseline_elapsed_sec": baseline_elapsed,
+                "baseline_remaining_sec": max(0.0, requested_baseline_seconds - baseline_elapsed),
+                "gray_elapsed_sec": gray_elapsed,
+                "gray_remaining_sec": max(0.0, minimum_gray_seconds - gray_elapsed),
+                "gray_satisfied": gray_elapsed >= minimum_gray_seconds,
+                "override_requested": override_requested,
+            }
+        )
+
     gate_entry = now_fn()
     baseline_elapsed = max(0.0, gate_entry - baseline_start_monotonic)
     gray_elapsed = max(0.0, gate_entry - gray_start_monotonic)
     baseline_remaining = max(0.0, requested_baseline_seconds - baseline_elapsed)
     gray_remaining = max(0.0, minimum_gray_seconds - gray_elapsed)
+    report(gate_entry)
 
     if baseline_remaining <= 0.0 and gray_remaining <= 0.0:
         end_reason = "timer_satisfied_during_preparation"
@@ -161,18 +179,21 @@ def wait_for_prestimulus_gate(
             if override_event is not None and override_event.is_set():
                 override_used = True
                 end_reason = "user_override"
+                report(now, override_requested=True)
                 while gray_remaining > 0.0:
                     waited_after_override = True
                     sleep_fn(min(poll_interval_sec, gray_remaining))
                     now = now_fn()
                     gray_elapsed = max(0.0, now - gray_start_monotonic)
                     gray_remaining = max(0.0, minimum_gray_seconds - gray_elapsed)
+                    report(now, override_requested=True)
                 break
             if baseline_remaining <= 0.0 and gray_remaining <= 0.0:
                 break
             sleep_fn(poll_interval_sec)
 
     finished = now_fn()
+    report(finished, override_requested=override_used)
     return BaselineResult(
         requested_baseline_seconds=requested_baseline_seconds,
         actual_camera_baseline_seconds=max(0.0, finished - baseline_start_monotonic),

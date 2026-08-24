@@ -71,7 +71,7 @@ Camera selection options:
 - `--no-camera`: disable camera recording without asking
 - no flag: prompt with `Record face camera? [Y/n]:`
 
-The camera-enabled path shows gray with a black photodiode patch before the synchronous camera start command is issued. The photodiode signal is the physical timing ground truth; software request/return timestamps are logged for reference only.
+The camera-enabled path shows gray with a black photodiode patch before the synchronous camera start command is issued. `REC` is anchored to the controller-side camera-start confirmation monotonic timestamp, while request and confirmation timestamps are both retained. REC elapsed time freezes at the confirmed camera stop before settling, transfer, hashing, FFmpeg, FFprobe, or remote cleanup. The photodiode signal is the physical timing ground truth; software request/return timestamps are logged for reference only.
 
 After a camera-backed run, `Stop camera recording and fetch files now? [Y/n]:` defaults to yes. Enter `n` only if you intentionally want to leave the camera running for manual cleanup.
 
@@ -122,13 +122,15 @@ Immediately before playback starts, the runner prints:
 - the expected time until protocol completion
 - the estimated local completion timestamp
 
-During playback, the console uses a single-line ASCII progress bar:
+During playback, the console uses a throttled operator status line:
 
 ```text
-[##########----------] 320/640  50.0% orientation=90.0 elapsed 7:47 ETA 7:47
+REC 00:12:35 | TASK 320/640 (50.0%) | orientation=90.0 | planned remaining 00:07:47 | finish ~14:52:10
 ```
 
-The ETA includes the final gray epoch but excludes camera stop/fetch/convert work. Updates happen only after a full stimulus+ITI epoch for drifting gratings or a full sweep+gray epoch for retinotopy, so default retinotopy progress advances once about every 25 seconds. In non-interactive output, each progress update is emitted on its own line.
+The ETA uses the exact planned suffix duration, includes the final gray epoch, and excludes camera stop/fetch/convert work. Updates happen only after a full stimulus+ITI epoch for drifting gratings or a full sweep+gray epoch for retinotopy. TTY output is throttled to about 1 second; non-TTY output is a sparse 30-second heartbeat. RPG `display_raw()` calls are blocking, so status output is best-effort at safe software/RPG boundaries and never uses a background thread or shortened raw. No heartbeat is written to the event CSV. The photodiode/DAQ remains the physical display-timing ground truth.
+
+During camera prestimulus baseline, the status line reports `REC`, baseline remaining, gray remaining/satisfied state, and any early-start override. After a camera stop is confirmed, REC is frozen and transfer/conversion status is reported separately.
 
 ## Cache And Sessions
 
@@ -140,9 +142,14 @@ Session outputs are stored under `/mnt/hd/<session_id>/` and include:
 - `<session_id>_event_log.csv`
 - `<session_id>_metadata.json`
 - `<session_id>_stimulus_manifest.json`
+- `session_manifest.json`
 - `video/`
 
 Large persistent raw movies stay in the cache and are not copied into every session.
+
+`<session_id>_stimulus_manifest.json` remains the cache/stimulus manifest used by analysis. `session_manifest.json` is the separate general session manifest and records protocol, output schema versions, final `session_status`, and relative paths to metadata, planned sequence, event log, stimulus manifest, and video manifest. `session_completed` is retained for compatibility and means that the visual protocol reached its intended end; `session_status` is the full session/archive outcome. A visual success with a user-left-running camera is therefore recorded as `stimulus_complete_camera_left_running`, not `complete`.
+
+The harmonized operator flow is: validate mouse ID and optional notes; resolve protocol and camera settings; review the exact planned summary; confirm before session-folder creation or camera start; run PRE baseline and TASK at safe boundaries; show final gray; stop/fetch/convert the camera or print the explicit manual recovery command; then write one shared final `session_status` to both metadata and `session_manifest.json`.
 
 ## Modes
 

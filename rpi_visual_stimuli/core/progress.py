@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import sys
-from typing import Optional, TextIO
+import time
+from typing import Callable, Optional, TextIO
+
+
+STATUS_TTY_INTERVAL_SEC = 1.0
+STATUS_NON_TTY_INTERVAL_SEC = 30.0
 
 
 def format_seconds(seconds: float) -> str:
@@ -12,6 +17,67 @@ def format_seconds(seconds: float) -> str:
     if hours:
         return f"{hours:d}:{minutes:02d}:{secs:02d}"
     return f"{minutes:d}:{secs:02d}"
+
+
+def format_clock_seconds(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+class StatusReporter:
+    """Throttled operator output; callers decide which safe boundaries to report."""
+
+    def __init__(
+        self,
+        *,
+        stream: Optional[TextIO] = None,
+        clock_fn: Callable[[], float] = time.monotonic,
+        tty_interval_sec: float = STATUS_TTY_INTERVAL_SEC,
+        non_tty_interval_sec: float = STATUS_NON_TTY_INTERVAL_SEC,
+    ) -> None:
+        self.stream = stream or sys.stdout
+        self.clock_fn = clock_fn
+        isatty = getattr(self.stream, "isatty", None)
+        self.interactive = bool(isatty()) if callable(isatty) else False
+        self.interval_sec = tty_interval_sec if self.interactive else non_tty_interval_sec
+        self._last_output_monotonic: Optional[float] = None
+        self._last_phase: Optional[str] = None
+        self._last_line_length = 0
+        self._finished = False
+
+    def update(self, message: str, *, phase: Optional[str] = None, force: bool = False) -> bool:
+        if self._finished:
+            return False
+        now = self.clock_fn()
+        phase_changed = phase is not None and phase != self._last_phase
+        if (
+            not force
+            and not phase_changed
+            and self._last_output_monotonic is not None
+            and now - self._last_output_monotonic < self.interval_sec
+        ):
+            return False
+        if self.interactive:
+            padding = " " * max(0, self._last_line_length - len(message))
+            self.stream.write("\r" + message + padding)
+            self._last_line_length = len(message)
+        else:
+            self.stream.write(message + "\n")
+        self.stream.flush()
+        self._last_output_monotonic = now
+        if phase is not None:
+            self._last_phase = phase
+        return True
+
+    def finish(self) -> None:
+        if self._finished:
+            return
+        if self.interactive:
+            self.stream.write("\n")
+            self.stream.flush()
+        self._finished = True
 
 
 def render_progress_line(
@@ -49,6 +115,8 @@ class ProgressReporter:
     _last_line_length: int = field(default=0, init=False)
     _finished: bool = field(default=False, init=False)
     _interactive: bool = field(default=False, init=False)
+    status_reporter: Optional[StatusReporter] = None
+    status_formatter: Optional[Callable[[str, int, str, float, float], str]] = None
 
     def __post_init__(self) -> None:
         if self.stream is None:
@@ -72,6 +140,12 @@ class ProgressReporter:
             remaining_seconds=remaining_seconds,
             bar_width=self.bar_width,
         )
+        if self.status_formatter is not None:
+            line = self.status_formatter(line, current_index, current_condition, elapsed_seconds, remaining_seconds)
+        if self.status_reporter is not None:
+            phase = current_condition.split("=", 1)[0]
+            self.status_reporter.update(line, phase=phase)
+            return
         if self._interactive:
             padding = " " * max(0, self._last_line_length - len(line))
             self.stream.write("\r" + line + padding)
@@ -83,6 +157,10 @@ class ProgressReporter:
 
     def finish(self) -> None:
         if self._finished:
+            return
+        if self.status_reporter is not None:
+            self.status_reporter.finish()
+            self._finished = True
             return
         if self._interactive:
             self.stream.write("\n")

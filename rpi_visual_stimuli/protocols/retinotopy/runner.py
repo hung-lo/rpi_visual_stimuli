@@ -21,7 +21,7 @@ from ...core.cli import (
     prompt_choice,
     prompt_float,
     prompt_int,
-    prompt_text,
+    resolve_identity,
     prompt_yes_no,
     resolve_camera_enabled,
 )
@@ -41,7 +41,14 @@ from ...core.preflight import (
     format_bytes,
     validate_storage_root,
 )
-from ...core.progress import ProgressReporter
+from ...core.operator_status import (
+    camera_rec_label,
+    camera_recording_elapsed_sec,
+    format_cleanup_status,
+    make_baseline_status_callback,
+    make_task_status_formatter,
+)
+from ...core.progress import ProgressReporter, StatusReporter
 from ...core.raw_cache import copy_manifest_to_session
 from ...core.rpg_display import (
     diagnose_rpg_display_return,
@@ -51,6 +58,15 @@ from ...core.rpg_display import (
     open_screen,
 )
 from ...core.session import build_session_context, create_session_directories
+from ...core.session_outputs import (
+    EVENT_LOG_SCHEMA_VERSION,
+    PLANNED_SEQUENCE_SCHEMA_VERSION,
+    SESSION_OUTPUT_SCHEMA_VERSION,
+    STIMULUS_MANIFEST_SCHEMA_VERSION,
+    resolve_session_status,
+    session_status_exit_code,
+    write_session_manifest,
+)
 from ...core.timestamps import utc_iso_now
 from .cache import (
     approximate_build_peak_bytes,
@@ -87,15 +103,22 @@ def build_parser() -> argparse.ArgumentParser:
 def _prompt_protocol_config(system_config: SystemConfig, *, test_mode: bool):
     if test_mode:
         return build_test_config(system_config)
-    mapping_mode = prompt_text("Mapping mode: 2 directions or 4 directions", default="2").strip().lower()
-    if mapping_mode not in {"2", "4"}:
-        raise ValueError("mapping mode must be 2 or 4")
+    mapping_mode = prompt_choice(
+        "Mapping mode: 2 directions or 4 directions",
+        choices=("2", "4"),
+        default="2",
+    )
     enabled_directions = DEFAULT_DIRECTIONS if mapping_mode == "2" else FOUR_DIRECTION_MODE
-    repeats_per_direction = prompt_int("Repeats per direction", default=DEFAULT_REPEATS_PER_DIRECTION)
-    sweep_duration_sec = prompt_float("Sweep duration (sec)", default=20.0)
-    inter_sweep_gray_sec = prompt_float("Gray interval between sweeps (sec)", default=5.0)
-    movement_frame_rate_hz = prompt_int("Movement frame rate (Hz)", default=15)
-    order_mode = prompt_text("Sequence order: fixed or shuffled", default="fixed").strip().lower()
+    repeats_per_direction = prompt_int("Repeats per direction", default=DEFAULT_REPEATS_PER_DIRECTION, minimum=1, maximum=1000)
+    sweep_duration_sec = prompt_float("Sweep duration (sec)", default=20.0, minimum=0.001, maximum=3600.0)
+    inter_sweep_gray_sec = prompt_float("Gray interval between sweeps (sec)", default=5.0, minimum=0.001, maximum=3600.0)
+    movement_frame_rate_hz = prompt_int(
+        "Movement frame rate (Hz)",
+        default=15,
+        minimum=1,
+        maximum=system_config.screen.refresh_rate_hz,
+    )
+    order_mode = prompt_choice("Sequence order: fixed or shuffled", choices=("fixed", "shuffled"), default="fixed")
     return build_config(
         system_config,
         sweep_duration_sec=sweep_duration_sec,
@@ -114,9 +137,15 @@ def _print_summary(
     camera_enabled: bool,
     baseline_minutes: Optional[float],
     duration_summary: ProtocolDurationSummary,
+    *,
+    mouse_id: str = "(not provided)",
+    session_notes: str = "",
 ) -> None:
     print()
     print("Retinotopy setup summary:")
+    print(f"  Mouse ID: {mouse_id}")
+    print(f"  Session notes: {session_notes or '(none)'}")
+    print(f"  Protocol: {PROTOCOL_NAME}")
     print(f"  Camera enabled: {camera_enabled}")
     if baseline_minutes is not None:
         print(f"  Camera baseline minutes: {baseline_minutes}")
@@ -125,9 +154,18 @@ def _print_summary(
     print(f"  Total sweeps: {len(trials)}")
     print(f"  Sweep duration: {config.sweep_duration_sec} sec")
     print(f"  Gray interval: {config.inter_sweep_gray_sec} sec")
+    print(f"  Initial gray: {config.initial_gray_sec} sec")
+    print(f"  Final gray: {config.final_gray_sec} sec")
     print(f"  Movement frame rate: {config.movement_frame_rate_hz} Hz")
     print(f"  Refreshes per movement frame: {config.refreshes_per_movement_frame}")
     print(f"  Cache root: {cache_root_for_config(system_config, config)}")
+    print(f"  Output destination: {system_config.output_root}")
+    print(
+        "  OL7 calibration: "
+        f"{system_config.screen.width_px}x{system_config.screen.height_px} @ {system_config.screen.refresh_rate_hz} Hz, "
+        f"{system_config.screen.visible_width_cm} x {system_config.screen.visible_height_cm} cm, "
+        f"eye distance {system_config.viewer_geometry.eye_screen_distance_cm} cm"
+    )
     print(
         "  Exact planned sweep-sequence duration: "
         f"{_format_duration_with_seconds(duration_summary.trial_sequence_sec)}"
@@ -294,6 +332,10 @@ def _initial_metadata(
 ):
     provenance = read_source_provenance(repo_root / "docs" / "SOURCE_PROVENANCE.md")
     return {
+        "session_output_schema_version": SESSION_OUTPUT_SCHEMA_VERSION,
+        "event_log_schema_version": EVENT_LOG_SCHEMA_VERSION,
+        "planned_sequence_schema_version": PLANNED_SEQUENCE_SCHEMA_VERSION,
+        "stimulus_manifest_schema_version": STIMULUS_MANIFEST_SCHEMA_VERSION,
         "session_id": session.session_id,
         "protocol_name": PROTOCOL_NAME,
         "session_identifiers": session.to_dict(),
@@ -313,6 +355,10 @@ def _initial_metadata(
             "preflight_passed": bool(camera_enabled and preflight.get("camera_preflight", {}).get("returncode") == 0),
             "start_requested_utc": None,
             "start_returned_utc": None,
+            "camera_recording_request_monotonic_ns": None,
+            "camera_recording_confirmed_monotonic_ns": None,
+            "camera_stop_confirmed_monotonic_ns": None,
+            "camera_recording_elapsed_local_sec": None,
             "start_verified": False,
             "remote_host": system_config.camera.host,
             "remote_session_path": f"{system_config.camera.remote_video_root.rstrip('/')}/{session.session_id}",
@@ -357,6 +403,7 @@ def _initial_metadata(
         "sequence_seed": resolved_seed,
         "session_stage": "initialized",
         "session_completed": False,
+        "session_status": "incomplete",
         "failure_stage": None,
         "failure_summary": None,
         "start_utc": utc_iso_now(),
@@ -380,6 +427,21 @@ def _initial_metadata(
             "screen.display_raw(). It is not measured monitor onset. The photodiode is the "
             "physical timing ground truth."
         ),
+        "operational_timing": {
+            "camera_recording_request_monotonic_ns": None,
+            "camera_recording_confirmed_monotonic_ns": None,
+            "camera_stop_confirmed_monotonic_ns": None,
+            "camera_recording_elapsed_local_sec": None,
+            "prestim_start_monotonic_ns": None,
+            "prestim_end_monotonic_ns": None,
+            "prestim_elapsed_sec": None,
+            "task_start_monotonic_ns": None,
+            "task_end_monotonic_ns": None,
+            "task_elapsed_sec": None,
+            "final_gray_start_monotonic_ns": None,
+            "final_gray_end_monotonic_ns": None,
+            "final_gray_elapsed_sec": None,
+        },
     }
 
 
@@ -496,6 +558,7 @@ def _serialize_camera_cleanup_result(result: Optional[camera_core.CameraCleanupR
         "remote_raw_cleanup_error": result.remote_raw_cleanup_error,
         "remote_raw_retained": result.remote_raw_retained,
         "camera_data_secured": result.camera_data_secured,
+        "camera_stop_confirmed_monotonic_ns": result.camera_stop_confirmed_monotonic_ns,
         "latest_state": result.latest_state,
         "stop_result": _serialize_camera_command_result(result.stop_result),
         "fetch_result": _serialize_camera_command_result(result.fetch_result),
@@ -507,8 +570,7 @@ def run(args: argparse.Namespace) -> int:
     repo_root = Path(__file__).resolve().parents[3]
     system_config_path = Path(args.system_config)
     system_config = load_system_config(system_config_path)
-    mouse_id_raw = prompt_text("Mouse ID: ")
-    session_notes = prompt_text("Session notes, optional: ")
+    mouse_id_raw, session_notes = resolve_identity(args)
     camera_requested = False if args.preview_only or args.build_cache_only else resolve_camera_enabled(args)
     camera_enabled = camera_requested
     baseline_minutes = None
@@ -516,6 +578,8 @@ def run(args: argparse.Namespace) -> int:
         baseline_minutes = prompt_float(
             "Camera baseline minutes",
             default=system_config.camera.default_prestim_baseline_minutes,
+            minimum=0.0,
+            maximum=60.0,
         )
     config = _prompt_protocol_config(system_config, test_mode=args.test)
     trials, resolved_seed = build_trial_sequence(system_config, config)
@@ -529,7 +593,16 @@ def run(args: argparse.Namespace) -> int:
     )
     planned_cache_dir = cache_root_for_config(system_config, config)
     planned_rows = _planned_rows(trials, planned_cache_dir.name)
-    _print_summary(system_config, config, trials, camera_enabled, baseline_minutes, duration_summary)
+    _print_summary(
+        system_config,
+        config,
+        trials,
+        camera_enabled,
+        baseline_minutes,
+        duration_summary,
+        mouse_id=mouse_id_raw,
+        session_notes=session_notes,
+    )
 
     if args.preview_only:
         preview_cache_dir, using_fallback = _resolve_preview_cache_dir(repo_root, planned_cache_dir)
@@ -621,7 +694,16 @@ def run(args: argparse.Namespace) -> int:
             camera_enabled=camera_enabled,
             baseline_minutes=baseline_minutes,
         )
-        _print_summary(system_config, config, trials, camera_enabled, baseline_minutes, duration_summary)
+        _print_summary(
+            system_config,
+            config,
+            trials,
+            camera_enabled,
+            baseline_minutes,
+            duration_summary,
+            mouse_id=mouse_id_raw,
+            session_notes=session_notes,
+        )
 
     if not args.build_cache_only:
         if not prompt_yes_no("Start this session", default_yes=True):
@@ -675,7 +757,7 @@ def run(args: argparse.Namespace) -> int:
         planned_rows,
         list(planned_rows[0].keys()) if planned_rows else ["trial_index"],
     )
-    copy_manifest_to_session(cache.cache_dir, session.session_manifest_path)
+    copy_manifest_to_session(cache.cache_dir, session.stimulus_manifest_path)
     initial_metadata = _initial_metadata(
         repo_root,
         system_config_path,
@@ -702,6 +784,12 @@ def run(args: argparse.Namespace) -> int:
         duration_summary=duration_summary,
     )
     update_session_metadata(session.metadata_path, initial_metadata)
+    write_session_manifest(
+        session,
+        protocol=PROTOCOL_NAME,
+        status="incomplete",
+        camera_enabled=camera_enabled,
+    )
 
     baseline_monitor = None
     camera_started = False
@@ -711,12 +799,17 @@ def run(args: argparse.Namespace) -> int:
     failure_summary = None
     cleanup_stage = None
     cleanup_error = None
+    camera_cleanup_error = None
+    other_cleanup_error = None
     keyboard_interrupt = False
     stored_exception = None
     session_end_logged = False
     camera_cleanup_result = None
     camera_start_requested_utc = None
     camera_start_returned_utc = None
+    camera_recording_request_monotonic_ns = None
+    camera_recording_confirmed_monotonic_ns = None
+    camera_stop_confirmed_monotonic_ns = None
     camera_start_verified = False
     baseline_result = None
     raw_loading_duration_sec = None
@@ -724,6 +817,13 @@ def run(args: argparse.Namespace) -> int:
     gpio_controller = None
     screen_opened = False
     progress_reporter = None
+    status_reporter = StatusReporter()
+    prestim_start_monotonic_ns = None
+    prestim_end_monotonic_ns = None
+    task_start_monotonic_ns = None
+    task_end_monotonic_ns = None
+    final_gray_start_monotonic_ns = None
+    final_gray_end_monotonic_ns = None
     try:
         baseline_gray = get_baseline_gray_raw(cache.cache_dir, system_config, convert_raw_fn=rpg.convert_raw)
         initial_gray_frames = max(1, int(round(config.initial_gray_sec * system_config.screen.refresh_rate_hz)))
@@ -754,6 +854,8 @@ def run(args: argparse.Namespace) -> int:
                 current_stage = "displaying_prestim_gray"
                 prestim_timing = display_raw_with_timing(screen, loaded_baseline)
                 gray_start_monotonic = time.monotonic()
+                prestim_start_monotonic_ns = int(gray_start_monotonic * 1_000_000_000)
+                prestim_end_monotonic_ns = time.monotonic_ns()
                 append_csv_row(
                     session.event_log_path,
                     {
@@ -765,6 +867,7 @@ def run(args: argparse.Namespace) -> int:
                     },
                     EVENT_FIELDS,
                 )
+                camera_recording_request_monotonic_ns = time.monotonic_ns()
                 camera_start_requested_utc = utc_iso_now()
                 append_csv_row(
                     session.event_log_path,
@@ -785,6 +888,7 @@ def run(args: argparse.Namespace) -> int:
                 )
                 camera_started = True
                 camera_start_verified = True
+                camera_recording_confirmed_monotonic_ns = time.monotonic_ns()
                 camera_start_returned_utc = utc_iso_now()
                 baseline_start_monotonic = time.monotonic()
                 append_csv_row(
@@ -824,6 +928,12 @@ def run(args: argparse.Namespace) -> int:
                     baseline_start_monotonic=baseline_start_monotonic,
                     gray_start_monotonic=gray_start_monotonic,
                     override_event=baseline_monitor.override_event,
+                    status_callback=make_baseline_status_callback(
+                        status_reporter,
+                        confirmed_ns_fn=lambda: camera_recording_confirmed_monotonic_ns,
+                        stop_ns_fn=lambda: camera_stop_confirmed_monotonic_ns,
+                        now_ns_fn=time.monotonic_ns,
+                    ),
                 )
                 append_csv_row(
                     session.event_log_path,
@@ -852,7 +962,9 @@ def run(args: argparse.Namespace) -> int:
                     EVENT_FIELDS,
                 )
                 current_stage = "displaying_prestim_gray"
+                prestim_start_monotonic_ns = time.monotonic_ns()
                 prestim_timing = display_raw_with_timing(screen, loaded_initial_gray)
+                prestim_end_monotonic_ns = time.monotonic_ns()
                 append_csv_row(
                     session.event_log_path,
                     {
@@ -879,7 +991,17 @@ def run(args: argparse.Namespace) -> int:
                 trial_sequence_sec=duration_summary.trial_sequence_sec,
                 final_gray_sec=config.final_gray_sec,
             )
-            progress_reporter = ProgressReporter(total_count=len(trials))
+            progress_reporter = ProgressReporter(
+                total_count=len(trials),
+                status_reporter=status_reporter,
+                status_formatter=make_task_status_formatter(
+                    total_count=len(trials),
+                    camera_enabled=camera_enabled,
+                    confirmed_ns_fn=lambda: camera_recording_confirmed_monotonic_ns,
+                    stop_ns_fn=lambda: camera_stop_confirmed_monotonic_ns,
+                    now_ns_fn=time.monotonic_ns,
+                ),
+            )
             playback_start_monotonic = time.monotonic()
             progress_reporter.update(
                 current_index=0,
@@ -887,6 +1009,7 @@ def run(args: argparse.Namespace) -> int:
                 elapsed_seconds=0.0,
                 remaining_seconds=duration_summary.trial_sequence_sec + config.final_gray_sec,
             )
+            task_start_monotonic_ns = time.monotonic_ns()
             append_csv_row(
                 session.event_log_path,
                 {"event_type": "session_start", "cache_hash": cache.cache_hash},
@@ -907,8 +1030,17 @@ def run(args: argparse.Namespace) -> int:
                 final_gray_sec=config.final_gray_sec,
                 gpio_controller=gpio_controller,
             )
+            task_end_monotonic_ns = time.monotonic_ns()
             current_stage = "final_gray"
+            progress_reporter.update(
+                current_index=len(trials),
+                current_condition="final_gray",
+                elapsed_seconds=time.monotonic() - playback_start_monotonic,
+                remaining_seconds=config.final_gray_sec,
+            )
+            final_gray_start_monotonic_ns = time.monotonic_ns()
             final_timing = display_raw_with_timing(screen, loaded_final_gray)
+            final_gray_end_monotonic_ns = time.monotonic_ns()
             append_csv_row(
                 session.event_log_path,
                 {
@@ -920,13 +1052,11 @@ def run(args: argparse.Namespace) -> int:
                 },
                 EVENT_FIELDS,
             )
-            if progress_reporter is not None:
-                progress_reporter.update(
-                    current_index=len(trials),
-                    current_condition="final_gray",
-                    elapsed_seconds=time.monotonic() - playback_start_monotonic,
-                    remaining_seconds=0.0,
-                )
+            status_reporter.update(
+                f"{camera_rec_label(camera_enabled, camera_recording_confirmed_monotonic_ns, now_monotonic_ns=time.monotonic_ns())} | visual protocol complete",
+                phase="complete",
+                force=True,
+            )
             append_csv_row(
                 session.event_log_path,
                 {"event_type": "session_end", "cache_hash": cache.cache_hash},
@@ -957,8 +1087,6 @@ def run(args: argparse.Namespace) -> int:
             )
             session_end_logged = True
     finally:
-        if progress_reporter is not None:
-            progress_reporter.finish()
         baseline_core.stop_early_start_monitor(baseline_monitor)
         gpio_cleanup_attempted = gpio_controller is not None
         gpio_cleanup_succeeded = None
@@ -970,19 +1098,56 @@ def run(args: argparse.Namespace) -> int:
                 gpio_cleanup_succeeded = True
             except Exception as exc:
                 gpio_cleanup_error = f"{type(exc).__name__}: {exc}"
-                if cleanup_error is None:
-                    cleanup_error = gpio_cleanup_error
+                other_cleanup_error = gpio_cleanup_error
         camera_cleanup_attempted = False
         if camera_started:
             camera_cleanup_attempted = True
-            if prompt_yes_no("Stop camera recording and fetch files now?", default_yes=True):
-                camera_cleanup_result = camera_core.stop_and_fetch_camera(
-                    system_config.camera,
-                    system_config.output_root,
-                    settle_seconds=CAMERA_SETTLING_SEC,
-                )
-                if camera_cleanup_result.cleanup_error and cleanup_error is None:
-                    cleanup_error = camera_cleanup_result.cleanup_error
+            try:
+                stop_and_fetch = prompt_yes_no("Stop camera recording and fetch files now?", default_yes=True)
+            except (EOFError, KeyboardInterrupt) as exc:
+                stop_and_fetch = False
+                camera_cleanup_error = f"{type(exc).__name__}: {str(exc) or 'operator input interrupted'}"
+                keyboard_interrupt = keyboard_interrupt or isinstance(exc, KeyboardInterrupt)
+            if stop_and_fetch:
+                try:
+                    camera_cleanup_result = camera_core.stop_and_fetch_camera(
+                        system_config.camera,
+                        system_config.output_root,
+                        settle_seconds=CAMERA_SETTLING_SEC,
+                        status_callback=lambda stage: status_reporter.update(
+                            format_cleanup_status(stage), phase=stage, force=True
+                        ),
+                    )
+                except KeyboardInterrupt:
+                    keyboard_interrupt = True
+                    camera_cleanup_error = "KeyboardInterrupt during camera cleanup"
+                    camera_cleanup_result = None
+                if camera_cleanup_result is None:
+                    camera_left_running = True
+                    print("Camera cleanup interrupted. Manual cleanup:")
+                    print(camera_core.manual_stop_fetch_command(repo_root))
+                    status_reporter.update("REC | camera cleanup interrupted", phase="camera_cleanup_interrupted", force=True)
+                    camera_cleanup_result = camera_core.CameraCleanupResult(
+                        stop_result=None,
+                        fetch_result=None,
+                        convert_result=None,
+                        left_running=True,
+                        cleanup_error=camera_cleanup_error,
+                    )
+                camera_stop_confirmed_monotonic_ns = camera_cleanup_result.camera_stop_confirmed_monotonic_ns
+                camera_cleanup_error = camera_cleanup_error or camera_cleanup_result.cleanup_error
+                if camera_stop_confirmed_monotonic_ns is not None:
+                    elapsed = camera_recording_elapsed_sec(
+                        camera_recording_confirmed_monotonic_ns,
+                        stop_confirmed_monotonic_ns=camera_stop_confirmed_monotonic_ns,
+                    )
+                    status_reporter.update(
+                        format_cleanup_status("camera_stop_confirmed", elapsed),
+                        phase="camera_stop_confirmed_final",
+                        force=True,
+                    )
+                if camera_cleanup_result.camera_data_secured:
+                    status_reporter.update("VIDEO | camera data secured", phase="camera_data_secured", force=True)
             else:
                 camera_left_running = True
                 camera_cleanup_result = camera_core.CameraCleanupResult(
@@ -993,6 +1158,33 @@ def run(args: argparse.Namespace) -> int:
                 )
                 print("Camera left running. Manual cleanup:")
                 print(camera_core.manual_stop_fetch_command(repo_root))
+                status_reporter.update(
+                    "REC | camera left running by user",
+                    phase="camera_left_running",
+                    force=True,
+                )
+        cleanup_error = camera_cleanup_error or other_cleanup_error
+        session_status = resolve_session_status(
+            visual_protocol_completed=session_completed,
+            camera_enabled=camera_enabled,
+            camera_left_running=camera_left_running,
+            camera_data_secured=None if camera_cleanup_result is None else camera_cleanup_result.camera_data_secured,
+            camera_cleanup_error=camera_cleanup_error,
+            video_pending=bool(
+                camera_enabled
+                and camera_cleanup_result is not None
+                and not camera_left_running
+                and camera_cleanup_error is None
+                and camera_cleanup_result.camera_data_secured is not True
+            ),
+            interrupted=keyboard_interrupt,
+            primary_exception=stored_exception,
+            other_cleanup_error=other_cleanup_error,
+        )
+        if progress_reporter is not None:
+            progress_reporter.finish()
+        else:
+            status_reporter.finish()
         cleanup_stage = _resolve_cleanup_stage(
             screen_opened=screen_opened,
             gpio_cleanup_attempted=gpio_cleanup_attempted,
@@ -1001,6 +1193,7 @@ def run(args: argparse.Namespace) -> int:
         update_session_metadata(
             session.metadata_path,
             session_completed=session_completed,
+            session_status=session_status,
             session_stage="complete" if session_completed else current_stage,
             failure_stage=None if session_completed else failure_stage,
             failure_summary=None if session_completed else failure_summary,
@@ -1021,7 +1214,7 @@ def run(args: argparse.Namespace) -> int:
                         if camera_cleanup_result is None
                         else camera_cleanup_result.camera_data_secured is True
                     ),
-                    "error": None if camera_cleanup_result is None else camera_cleanup_result.cleanup_error,
+                    "error": camera_cleanup_error,
                 },
             },
             end_utc=utc_iso_now(),
@@ -1030,6 +1223,13 @@ def run(args: argparse.Namespace) -> int:
                 "enabled": camera_enabled,
                 "start_requested_utc": camera_start_requested_utc,
                 "start_returned_utc": camera_start_returned_utc,
+                "camera_recording_request_monotonic_ns": camera_recording_request_monotonic_ns,
+                "camera_recording_confirmed_monotonic_ns": camera_recording_confirmed_monotonic_ns,
+                "camera_stop_confirmed_monotonic_ns": camera_stop_confirmed_monotonic_ns,
+                "camera_recording_elapsed_local_sec": camera_recording_elapsed_sec(
+                    camera_recording_confirmed_monotonic_ns,
+                    stop_confirmed_monotonic_ns=camera_stop_confirmed_monotonic_ns,
+                ),
                 "start_verified": camera_start_verified,
                 "stop_requested": bool(camera_cleanup_result and camera_cleanup_result.stop_result is not None),
                 "stopped": None if camera_cleanup_result is None else camera_cleanup_result.camera_stop_confirmed,
@@ -1051,6 +1251,31 @@ def run(args: argparse.Namespace) -> int:
                 "end_reason": None if baseline_result is None else baseline_result.end_reason,
                 "raw_loading_duration_sec": raw_loading_duration_sec,
             },
+            operational_timing={
+                **initial_metadata["operational_timing"],
+                "camera_recording_request_monotonic_ns": camera_recording_request_monotonic_ns,
+                "camera_recording_confirmed_monotonic_ns": camera_recording_confirmed_monotonic_ns,
+                "camera_stop_confirmed_monotonic_ns": camera_stop_confirmed_monotonic_ns,
+                "camera_recording_elapsed_local_sec": camera_recording_elapsed_sec(
+                    camera_recording_confirmed_monotonic_ns,
+                    stop_confirmed_monotonic_ns=camera_stop_confirmed_monotonic_ns,
+                ),
+                "prestim_start_monotonic_ns": prestim_start_monotonic_ns,
+                "prestim_end_monotonic_ns": prestim_end_monotonic_ns,
+                "prestim_elapsed_sec": None if prestim_start_monotonic_ns is None or prestim_end_monotonic_ns is None else max(0.0, (prestim_end_monotonic_ns - prestim_start_monotonic_ns) / 1_000_000_000.0),
+                "task_start_monotonic_ns": task_start_monotonic_ns,
+                "task_end_monotonic_ns": task_end_monotonic_ns,
+                "task_elapsed_sec": None if task_start_monotonic_ns is None or task_end_monotonic_ns is None else max(0.0, (task_end_monotonic_ns - task_start_monotonic_ns) / 1_000_000_000.0),
+                "final_gray_start_monotonic_ns": final_gray_start_monotonic_ns,
+                "final_gray_end_monotonic_ns": final_gray_end_monotonic_ns,
+                "final_gray_elapsed_sec": None if final_gray_start_monotonic_ns is None or final_gray_end_monotonic_ns is None else max(0.0, (final_gray_end_monotonic_ns - final_gray_start_monotonic_ns) / 1_000_000_000.0),
+            },
+        )
+        write_session_manifest(
+            session,
+            protocol=PROTOCOL_NAME,
+            status=session_status,
+            camera_enabled=camera_enabled,
         )
     if stored_exception is not None:
         raise stored_exception
@@ -1058,7 +1283,7 @@ def run(args: argparse.Namespace) -> int:
         return 130
     if cleanup_error is not None:
         raise RuntimeError(cleanup_error)
-    return 0
+    return session_status_exit_code(session_status)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -1069,3 +1294,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("ERROR: interrupted", file=sys.stderr)
+        return 130
