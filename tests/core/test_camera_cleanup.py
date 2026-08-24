@@ -22,6 +22,8 @@ class CameraCleanupTests(unittest.TestCase):
 
     def test_cleanup_order_is_stop_then_sleep_then_fetch_then_convert(self):
         call_order: list[str] = []
+        fetch_kwargs = {}
+        convert_kwargs = {}
 
         def stop_side_effect(*args, **kwargs):
             call_order.append("stop")
@@ -32,10 +34,12 @@ class CameraCleanupTests(unittest.TestCase):
 
         def fetch_side_effect(*args, **kwargs):
             call_order.append("fetch")
+            fetch_kwargs.update(kwargs)
             return _result(name="fetch")
 
         def convert_side_effect(*args, **kwargs):
             call_order.append("convert")
+            convert_kwargs.update(kwargs)
             return _result(name="convert")
 
         with patch.object(camera_core, "stop_camera", side_effect=stop_side_effect), patch.object(
@@ -55,6 +59,34 @@ class CameraCleanupTests(unittest.TestCase):
         self.assertTrue(result.convert_result.succeeded)
         self.assertEqual(result.settle_seconds, 2.5)
         self.assertIsNone(result.cleanup_error)
+        self.assertFalse(fetch_kwargs["keep_source_files"])
+        self.assertFalse(convert_kwargs["keep_source_files"])
+
+    def test_keep_source_intent_reaches_fetch_and_convert(self):
+        fetch_kwargs = {}
+        convert_kwargs = {}
+
+        def fetch_side_effect(*args, **kwargs):
+            fetch_kwargs.update(kwargs)
+            return _result(name="fetch")
+
+        def convert_side_effect(*args, **kwargs):
+            convert_kwargs.update(kwargs)
+            return _result(name="convert")
+
+        with patch.object(camera_core, "stop_camera", return_value=_result(name="stop")), patch.object(
+            camera_core, "fetch_camera", side_effect=fetch_side_effect
+        ), patch.object(camera_core, "convert_camera", side_effect=convert_side_effect):
+            result = camera_core.stop_and_fetch_camera(
+                self.system_config.camera,
+                self.system_config.output_root,
+                keep_source_files=True,
+            )
+
+        self.assertIsNone(result.cleanup_error)
+        self.assertTrue(fetch_kwargs["keep_source_files"])
+        self.assertTrue(fetch_kwargs["skip_conversion"])
+        self.assertTrue(convert_kwargs["keep_source_files"])
 
     def test_fetch_and_convert_are_skipped_when_stop_fails(self):
         with patch.object(camera_core, "stop_camera", return_value=_result(name="stop", returncode=1, stderr="stop failed")), patch.object(

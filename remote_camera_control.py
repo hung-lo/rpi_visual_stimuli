@@ -662,6 +662,8 @@ def build_state_from_args(args) -> dict[str, object]:
         "camera_pid": None,
         "camera_acquisition_identity": None,
         "camera_stop_confirmed": False,
+        "remote_raw_retention_requested": False,
+        "remote_raw_cleanup_status": None,
         "camera_host": resolve_camera_host(args),
         "framerate": getattr(args, "framerate", CAMERA_FRAMERATE),
         "remote_camera_repo": resolve_remote_repo(args),
@@ -930,6 +932,8 @@ def _base_video_manifest(state: Dict[str, object]) -> Dict[str, object]:
         "ffprobe_results": state.get("ffprobe_results", {}),
         "remote_raw_cleanup_attempted": bool(state.get("remote_raw_cleanup_attempted", False)),
         "remote_raw_cleanup_completed": bool(state.get("remote_raw_cleanup_completed", False)),
+        "remote_raw_retention_requested": bool(state.get("remote_raw_retention_requested", False)),
+        "remote_raw_cleanup_status": state.get("remote_raw_cleanup_status"),
         "remote_raw_cleanup_error": state.get("remote_raw_cleanup_error"),
         "remote_raw_retained": bool(state.get("remote_raw_retained", True)),
         "camera_fetch_status": state.get("camera_fetch_status"),
@@ -1005,16 +1009,23 @@ def fresh_cleanup_gate(
     dry_run: bool = False,
 ) -> Dict[str, object]:
     """Authorize cleanup using current disk/hash/media checks, never stale flags."""
+    keep_source_files = bool(
+        keep_source_files or state.get("remote_raw_retention_requested", False)
+    )
+    if keep_source_files:
+        state["remote_raw_retention_requested"] = True
     state["camera_raw_files_verified"] = False
     state["camera_raw_hash_verified"] = False
     state["camera_mp4_verified"] = False
     state["remote_raw_cleanup_attempted"] = False
     state["remote_raw_cleanup_completed"] = False
+    state["remote_raw_cleanup_status"] = "pending"
     state["remote_raw_cleanup_error"] = None
     state["remote_raw_retained"] = True
     manifest = state.get("remote_raw_manifest")
     if not isinstance(manifest, list) or not manifest:
         state["camera_data_secured"] = False
+        state["remote_raw_cleanup_status"] = "failed"
         state["remote_raw_cleanup_error"] = "saved remote manifest is missing"
         return {"secured": False, "error": state["remote_raw_cleanup_error"]}
     local_verification = verify_local_raw_files(manifest, Path(str(state["local_video_dir"])))
@@ -1023,6 +1034,7 @@ def fresh_cleanup_gate(
     state["camera_raw_hash_verified"] = bool(local_verification["hash_verified"])
     if not state["camera_raw_files_verified"] or not state["camera_raw_hash_verified"]:
         state["camera_data_secured"] = False
+        state["remote_raw_cleanup_status"] = "failed"
         state["remote_raw_cleanup_error"] = "; ".join(local_verification["errors"])
         return {"secured": False, "error": state["remote_raw_cleanup_error"]}
     mp4_verification = _fresh_mp4_verification(state, dry_run=dry_run)
@@ -1030,28 +1042,40 @@ def fresh_cleanup_gate(
     state["camera_mp4_verified"] = bool(mp4_verification["verified"])
     if not state["camera_mp4_verified"]:
         state["camera_data_secured"] = False
+        state["remote_raw_cleanup_status"] = "failed"
         state["remote_raw_cleanup_error"] = str(mp4_verification["error"])
         return {"secured": False, "error": state["remote_raw_cleanup_error"]}
     if not state.get("camera_stop_confirmed", False):
+        state["remote_raw_cleanup_status"] = "failed"
         state["remote_raw_cleanup_error"] = "camera stop has not been confirmed; remote raw retained"
         state["camera_data_secured"] = False
         return {"secured": False, "error": state["remote_raw_cleanup_error"]}
     if keep_source_files:
-        state["remote_raw_cleanup_error"] = "remote raw retained by explicit --keep-source-files"
+        state["remote_raw_retention_requested"] = True
+        state["remote_raw_cleanup_status"] = "retained_by_choice"
+        state["remote_raw_cleanup_error"] = None
         state["camera_data_secured"] = bool(state.get("camera_stop_confirmed", False))
-        return {"secured": state["camera_data_secured"], "error": state["remote_raw_cleanup_error"]}
+        return {"secured": state["camera_data_secured"], "error": None}
     state["remote_raw_cleanup_attempted"] = True
-    result = _delete_remote_manifest_paths(
-        str(state["camera_host"]),
-        manifest,
-        remote_video_dir=str(state["remote_video_dir"]),
-        dry_run=dry_run,
-    )
+    try:
+        result = _delete_remote_manifest_paths(
+            str(state["camera_host"]),
+            manifest,
+            remote_video_dir=str(state["remote_video_dir"]),
+            dry_run=dry_run,
+        )
+    except Exception as exc:
+        state["remote_raw_cleanup_status"] = "failed"
+        state["remote_raw_cleanup_error"] = str(exc)
+        state["camera_data_secured"] = False
+        return {"secured": False, "error": state["remote_raw_cleanup_error"]}
     if result.returncode != 0:
+        state["remote_raw_cleanup_status"] = "failed"
         state["remote_raw_cleanup_error"] = result.stderr.strip() or "remote raw cleanup failed"
         state["camera_data_secured"] = False
         return {"secured": False, "error": state["remote_raw_cleanup_error"]}
     state["remote_raw_cleanup_completed"] = True
+    state["remote_raw_cleanup_status"] = "deleted"
     state["remote_raw_retained"] = False
     state["camera_data_secured"] = bool(state.get("camera_stop_confirmed", False))
     return {"secured": state["camera_data_secured"], "error": None}
@@ -1563,6 +1587,10 @@ def fetch_camera(args, state: Optional[dict[str, object]] = None) -> int:
         return 0
 
     remote_video_dir = str(state["remote_video_dir"])
+    retention_requested = bool(
+        state.get("remote_raw_retention_requested", False)
+        or getattr(args, "keep_source_files", False)
+    )
     state.update(
         camera_fetch_status="fetching",
         camera_transfer_command_completed=False,
@@ -1574,6 +1602,8 @@ def fetch_camera(args, state: Optional[dict[str, object]] = None) -> int:
         camera_mp4_verified=False,
         remote_raw_cleanup_attempted=False,
         remote_raw_cleanup_completed=False,
+        remote_raw_retention_requested=retention_requested,
+        remote_raw_cleanup_status="pending",
         remote_raw_cleanup_error=None,
         remote_raw_retained=True,
         camera_data_secured=False,
@@ -1626,6 +1656,7 @@ def fetch_camera(args, state: Optional[dict[str, object]] = None) -> int:
         state["camera_raw_hash_verified"] = bool(local_verification["hash_verified"])
         if not state["camera_raw_files_verified"] or not state["camera_raw_hash_verified"]:
             state["camera_fetch_status"] = "integrity_failed"
+            state["remote_raw_cleanup_status"] = "failed"
             state["remote_raw_cleanup_error"] = "; ".join(local_verification["errors"])
             _persist_state_and_manifest(state, dry_run=args.dry_run)
             raise CameraControlError(
@@ -1635,7 +1666,8 @@ def fetch_camera(args, state: Optional[dict[str, object]] = None) -> int:
         if args.skip_conversion:
             state["camera_conversion_deferred"] = True
             state["camera_fetch_status"] = "conversion_deferred"
-            state["remote_raw_cleanup_error"] = "conversion deferred; remote raw retained"
+            state["remote_raw_cleanup_status"] = "pending_conversion"
+            state["remote_raw_cleanup_error"] = None
             _persist_state_and_manifest(state, dry_run=args.dry_run)
         else:
             conversion = _convert_and_validate_files(
@@ -1649,7 +1681,7 @@ def fetch_camera(args, state: Optional[dict[str, object]] = None) -> int:
             state["camera_conversion_deferred"] = False
             cleanup = fresh_cleanup_gate(
                 state,
-                keep_source_files=bool(args.keep_source_files),
+                keep_source_files=retention_requested,
                 dry_run=args.dry_run,
             )
             state["camera_fetch_status"] = "secured" if cleanup["secured"] else "retained"
@@ -1659,6 +1691,8 @@ def fetch_camera(args, state: Optional[dict[str, object]] = None) -> int:
     except Exception as exc:
         if state.get("camera_fetch_status") in {None, "fetching"}:
             state["camera_fetch_status"] = "failed"
+        if state.get("remote_raw_cleanup_status") in {None, "pending"}:
+            state["remote_raw_cleanup_status"] = "failed"
         if not args.dry_run:
             save_state(state)
             write_video_manifest(state)
@@ -1695,6 +1729,12 @@ def convert_camera(args, state: Optional[dict[str, object]] = None) -> int:
     state["camera_raw_files_verified"] = False
     state["camera_raw_hash_verified"] = False
     state["camera_mp4_verified"] = False
+    keep_remote = bool(
+        state.get("remote_raw_retention_requested", False)
+        or getattr(args, "keep_source_files", False)
+    )
+    if keep_remote:
+        state["remote_raw_retention_requested"] = True
     cleanup_already_completed = bool(state.get("remote_raw_cleanup_completed"))
     verification = verify_local_raw_files(manifest, local_video_dir)
     state["local_raw_verification"] = verification
@@ -1703,6 +1743,7 @@ def convert_camera(args, state: Optional[dict[str, object]] = None) -> int:
     if not state["camera_raw_files_verified"] or not state["camera_raw_hash_verified"]:
         state["camera_conversion_completed"] = False
         state["camera_data_secured"] = False
+        state["remote_raw_cleanup_status"] = "failed"
         state["remote_raw_retained"] = not cleanup_already_completed
         state["remote_raw_cleanup_error"] = "; ".join(verification["errors"])
         _persist_state_and_manifest(state, dry_run=args.dry_run)
@@ -1718,6 +1759,7 @@ def convert_camera(args, state: Optional[dict[str, object]] = None) -> int:
         state["camera_conversion_deferred"] = False
         state["camera_mp4_verified"] = False
         state["camera_data_secured"] = False
+        state["remote_raw_cleanup_status"] = "failed"
         state["remote_raw_retained"] = not cleanup_already_completed
         state["remote_raw_cleanup_error"] = str(exc)
         _persist_state_and_manifest(state, dry_run=args.dry_run)
@@ -1740,7 +1782,11 @@ def convert_camera(args, state: Optional[dict[str, object]] = None) -> int:
             and state.get("camera_stop_confirmed", False)
         )
     else:
-        cleanup = fresh_cleanup_gate(state, dry_run=args.dry_run)
+        cleanup = fresh_cleanup_gate(
+            state,
+            keep_source_files=keep_remote,
+            dry_run=args.dry_run,
+        )
         state["camera_fetch_status"] = "secured" if cleanup["secured"] else "retained"
     _persist_state_and_manifest(state, dry_run=args.dry_run)
     append_event(local_video_dir, "camera_conversion_returned", {"local_video_dir": str(local_video_dir)})
@@ -1834,6 +1880,7 @@ def build_parser() -> argparse.ArgumentParser:
     convert.add_argument("--mouse-id", default=None, help="Mouse ID if no saved session state exists yet.")
     convert.add_argument("--session-id", default=None, help="Session ID if no saved session state exists yet.")
     convert.add_argument("--framerate", type=int, default=CAMERA_FRAMERATE)
+    convert.add_argument("--keep-source-files", action="store_true", help="Retain verified remote source video files intentionally.")
     convert.set_defaults(func=convert_camera)
 
     preview = sub.add_parser("preview", parents=[common], help="Start a live camera preview, then stop it when you type y.")

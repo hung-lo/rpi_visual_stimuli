@@ -103,6 +103,16 @@ class CameraControllerIntegrationTests(unittest.TestCase):
         self.assertEqual(args.command, "convert")
         self.assertEqual(args.framerate, 47)
         self.assertEqual(args.local_output_root, str(self.local_output_root))
+        self.assertFalse(args.keep_source_files)
+
+        kept = camera_core.convert_camera(
+            self.camera_config,
+            self.local_output_root,
+            dry_run=True,
+            keep_source_files=True,
+        )
+        kept_args = self._parse_command(kept)
+        self.assertTrue(kept_args.keep_source_files)
 
     def test_status_command_parses_through_real_controller_parser(self):
         result = camera_core.camera_status(

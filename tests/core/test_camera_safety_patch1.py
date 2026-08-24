@@ -39,6 +39,36 @@ def _state(root: Path) -> dict[str, object]:
 
 
 class CameraSafetyPatch1Tests(unittest.TestCase):
+    def _start_args(self, root: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            allow_legacy_state=False,
+            camera_host="pi@camera",
+            dry_run=False,
+            remote_video_root="/remote/videos",
+            local_output_root=root,
+            mouse_id="mouse-1",
+            session_id="session-1",
+            framerate=30,
+            remote_camera_repo="/repo",
+            remote_camera_start="/repo/start.py",
+            remote_camera_stop="/repo/stop.sh",
+            protocol_name="retinotopy",
+            verify_wait_sec=0.0,
+        )
+
+    def _preflight(self, root: str) -> dict[str, object]:
+        return {
+            "camera_host": "pi@camera",
+            "remote_repo": "/repo",
+            "remote_start": "/repo/start.py",
+            "remote_stop": "/repo/stop.sh",
+            "remote_video_root": "/remote/videos",
+            "local_output_root": root,
+            "acquisition_running": False,
+            "acquisition_lines": [],
+            "known_state_session_id": None,
+        }
+
     def test_state_identity_errors_are_distinct(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "state.json"
@@ -107,6 +137,59 @@ class CameraSafetyPatch1Tests(unittest.TestCase):
                     controller.fetch_camera(args)
             ssh.assert_not_called()
             rsync.assert_not_called()
+
+    def test_invalid_state_blocks_convert_and_stop_fetch_dispatch(self):
+        parser = controller.build_parser()
+        cases = (
+            ({
+                "schema_version": controller.CAMERA_STATE_SCHEMA_VERSION,
+                "controller_repository": "vstim_natural",
+            }, ["convert"]),
+            ("{not-json", ["convert"]),
+            ({"schema_version": 999}, ["convert"]),
+            ({
+                "schema_version": controller.CAMERA_STATE_SCHEMA_VERSION,
+                "controller_repository": "vstim_natural",
+            }, ["stop-fetch"]),
+        )
+        for payload, command in cases:
+            with self.subTest(command=command, payload=payload):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    state_path = Path(temp_dir) / ".rpi_visual_stimuli_camera_session.json"
+                    if isinstance(payload, str):
+                        state_path.write_text(payload, encoding="utf-8")
+                    else:
+                        state_path.write_text(json.dumps(payload), encoding="utf-8")
+                    args = parser.parse_args(command + ["--local-output-root", temp_dir])
+                    with patch.object(controller, "STATE_FILE", state_path), patch.object(
+                        controller, "build_state_from_args"
+                    ) as build, patch.object(controller, "run_ssh") as ssh, patch.object(
+                        controller, "run_rsync"
+                    ) as rsync, patch.object(controller, "_convert_and_validate_files") as convert:
+                        with self.assertRaises(controller.CameraStateError):
+                            args.func(args)
+                    build.assert_not_called()
+                    ssh.assert_not_called()
+                    rsync.assert_not_called()
+                    convert.assert_not_called()
+
+    def test_ambiguous_legacy_state_blocks_stop_fetch_dispatch(self):
+        parser = controller.build_parser()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            legacy_path = Path(temp_dir) / ".last_remote_camera_session.json"
+            legacy_path.write_text(json.dumps({"session_id": "ambiguous"}), encoding="utf-8")
+            args = parser.parse_args([
+                "stop-fetch",
+                "--allow-legacy-state",
+                "--local-output-root",
+                temp_dir,
+            ])
+            with patch.object(controller, "STATE_FILE", Path(temp_dir) / "missing.json"), patch.object(
+                controller, "LEGACY_STATE_FILE", legacy_path
+            ), patch.object(controller, "run_ssh") as ssh:
+                with self.assertRaises(controller.CameraStateOwnershipError):
+                    args.func(args)
+            ssh.assert_not_called()
 
     def test_rsync_is_resumable_and_non_destructive(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -247,6 +330,67 @@ class CameraSafetyPatch1Tests(unittest.TestCase):
                     controller.stop_camera(args, state)
             self.assertFalse(state["camera_stop_confirmed"])
 
+    def test_stop_confirms_when_process_is_gone(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            state = _state(root)
+            state["state_source"] = "namespaced"
+            state["ownership_proven"] = True
+            args = SimpleNamespace(
+                allow_legacy_state=False,
+                camera_host=None,
+                remote_camera_stop="/repo/stop.sh",
+                remote_camera_start="/repo/start.py",
+                ignore_stop_errors=False,
+                dry_run=False,
+            )
+            responses = iter([
+                SimpleNamespace(returncode=0, stdout="", stderr=""),
+                SimpleNamespace(returncode=0, stdout="", stderr=""),
+            ])
+            with patch.object(controller, "run_ssh", side_effect=lambda *a, **k: next(responses)), patch.object(
+                controller, "append_event"), patch.object(controller, "save_state"), patch.object(
+                controller, "write_video_manifest"
+            ):
+                result = controller.stop_camera(args, state)
+            self.assertEqual(result, 0)
+            self.assertTrue(state["camera_stop_confirmed"])
+            self.assertIsNotNone(state["camera_stop_confirmed_utc"])
+
+    def test_start_requires_process_and_growing_output(self):
+        for growth in (
+            {"exists": False, "growing": False},
+            {"exists": True, "growing": False},
+            {"exists": True, "growing": True},
+        ):
+            with self.subTest(growth=growth), tempfile.TemporaryDirectory() as temp_dir:
+                args = self._start_args(temp_dir)
+                preflight = self._preflight(temp_dir)
+                saved = []
+
+                def remember(state):
+                    saved.append(dict(state))
+
+                acquisition = iter([
+                    {"running": True, "lines": ["123 python3 /repo/start.py"]},
+                    {"running": False, "lines": []},
+                ])
+                with patch.object(controller, "STATE_FILE", Path(temp_dir) / "state.json"), patch.object(
+                    controller, "_run_preflight_checks", return_value=preflight
+                ), patch.object(controller, "run_ssh", return_value=subprocess.CompletedProcess([], 0, "", "")), patch.object(
+                    controller, "_query_remote_acquisition", side_effect=lambda *a, **k: next(acquisition)
+                ), patch.object(controller, "verify_remote_output_growth", return_value=growth), patch.object(
+                    controller, "save_state", side_effect=remember
+                ), patch.object(controller, "write_video_manifest"), patch.object(
+                    controller, "append_event"), patch.object(controller.time, "sleep"):
+                    if growth["growing"]:
+                        self.assertEqual(controller.start_camera(args), 0)
+                        self.assertTrue(saved[-1]["camera_start_verified"])
+                    else:
+                        with self.assertRaises(controller.CameraControlError):
+                            controller.start_camera(args)
+                        self.assertTrue(any(not state["camera_start_verified"] for state in saved))
+
     def test_preview_eof_stops_preview_and_reports_error(self):
         args = SimpleNamespace(camera_host="pi@camera", dry_run=False)
         with patch.object(
@@ -288,6 +432,78 @@ class CameraSafetyPatch1Tests(unittest.TestCase):
             ):
                 with self.assertRaises(controller.CameraControlError):
                     controller.validate_mp4_with_ffprobe(path)
+
+    def test_ffprobe_rejects_stream_and_numeric_edge_cases(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "a.mp4"
+            path.write_bytes(b"mp4")
+            valid_stream = {
+                "codec_name": "h264",
+                "width": 1280,
+                "height": 720,
+                "avg_frame_rate": "30/1",
+                "r_frame_rate": "30/1",
+            }
+            cases = [
+                {"streams": [], "format": {"duration": "1"}},
+                {"streams": [dict(valid_stream, width=0)], "format": {"duration": "1"}},
+                {"streams": [dict(valid_stream, height=0)], "format": {"duration": "1"}},
+                {"streams": [valid_stream], "format": {"duration": "0"}},
+                {"streams": [valid_stream], "format": {"duration": "nan"}},
+                {"streams": [dict(valid_stream, avg_frame_rate="0/0", r_frame_rate="N/A")], "format": {"duration": "1"}},
+            ]
+            for payload in cases:
+                with self.subTest(payload=payload), patch.object(
+                    controller.shutil, "which", return_value="/usr/bin/ffprobe"
+                ), patch.object(
+                    controller.subprocess,
+                    "run",
+                    return_value=SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""),
+                ):
+                    with self.assertRaises(controller.CameraControlError):
+                        controller.validate_mp4_with_ffprobe(path)
+            with patch.object(controller.shutil, "which", return_value=None):
+                with self.assertRaises(controller.PreflightError):
+                    controller.validate_mp4_with_ffprobe(path)
+
+    def test_existing_valid_mp4_is_reused(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            video = Path(temp_dir)
+            raw = video / "a.h264"
+            output = video / "a.mp4"
+            raw.write_bytes(b"raw")
+            output.write_bytes(b"valid")
+            with patch.object(controller.shutil, "which", return_value="/usr/bin/ffmpeg"), patch.object(
+                controller, "validate_mp4_with_ffprobe", return_value={"duration_sec": 1.0}
+            ), patch.object(controller.subprocess, "run") as run:
+                result = controller._convert_and_validate_files(video)
+            self.assertEqual(result["converted_mp4_files"], [str(output)])
+            run.assert_not_called()
+
+    def test_existing_invalid_mp4_is_preserved_before_reconversion(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            video = Path(temp_dir)
+            raw = video / "a.h264"
+            output = video / "a.mp4"
+            raw.write_bytes(b"raw")
+            output.write_bytes(b"invalid")
+
+            def fake_ffmpeg(command, **_kwargs):
+                Path(command[-1]).write_bytes(b"part")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with patch.object(controller.shutil, "which", return_value="/usr/bin/ffmpeg"), patch.object(
+                controller, "validate_mp4_with_ffprobe", side_effect=[
+                    controller.CameraControlError("invalid existing"),
+                    {"duration_sec": 1.0},
+                    {"duration_sec": 1.0},
+                ]
+            ), patch.object(controller.subprocess, "run", side_effect=fake_ffmpeg):
+                result = controller._convert_and_validate_files(video)
+            self.assertTrue(output.exists())
+            self.assertTrue(list(video.glob("a.mp4.invalid*.mp4")))
+            self.assertTrue(raw.exists())
+            self.assertEqual(result["converted_mp4_files"], [str(output)])
 
     def test_ffmpeg_timeout_removes_part_and_keeps_raw(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -342,6 +558,155 @@ class CameraSafetyPatch1Tests(unittest.TestCase):
             persist.assert_called_once()
             ssh.assert_not_called()
             rsync.assert_not_called()
+
+    def test_keep_source_intent_persists_from_fetch_into_convert(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            state = _state(root)
+            state["state_source"] = "namespaced"
+            state["ownership_proven"] = True
+            video = Path(state["local_video_dir"])
+            video.mkdir(parents=True)
+            raw = video / "a.h264"
+            raw.write_bytes(b"abc")
+            mp4 = video / "a.mp4"
+            mp4.write_bytes(b"mp4")
+            manifest = [{
+                "remote_path": "/remote/videos/session-1/video/a.h264",
+                "filename": "a.h264",
+                "size_bytes": 3,
+                "sha256": hashlib.sha256(b"abc").hexdigest(),
+            }]
+            args = SimpleNamespace(
+                allow_legacy_state=False,
+                camera_host="pi@camera",
+                remote_video_root="/remote/videos",
+                local_output_root=temp_dir,
+                dry_run=False,
+                skip_conversion=True,
+                keep_source_files=True,
+            )
+            with patch.object(controller, "fetch_remote_manifest", return_value=manifest), patch.object(
+                controller, "run_rsync"
+            ), patch.object(controller, "append_event"), patch.object(
+                controller, "_persist_state_and_manifest"
+            ):
+                controller.fetch_camera(args, state)
+            self.assertTrue(state["remote_raw_retention_requested"])
+            self.assertIsNone(state["remote_raw_cleanup_error"])
+
+            convert_args = SimpleNamespace(
+                allow_legacy_state=False,
+                dry_run=False,
+                framerate=30,
+                keep_source_files=False,
+            )
+            with patch.object(controller, "_convert_and_validate_files", return_value={
+                "converted_mp4_files": [str(mp4)],
+                "ffprobe_results": {},
+            }), patch.object(controller, "validate_mp4_with_ffprobe", return_value={"duration_sec": 1.0}), patch.object(
+                controller, "append_event"
+            ), patch.object(controller, "_persist_state_and_manifest"), patch.object(
+                controller, "run_ssh"
+            ) as ssh:
+                controller.convert_camera(convert_args, state)
+            self.assertTrue(state["remote_raw_retention_requested"])
+            self.assertEqual(state["remote_raw_cleanup_status"], "retained_by_choice")
+            self.assertIsNone(state["remote_raw_cleanup_error"])
+            self.assertTrue(state["remote_raw_retained"])
+            self.assertTrue(state["camera_data_secured"])
+            ssh.assert_not_called()
+
+    def test_standalone_convert_keep_source_flag_retains_after_verification(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            state = _state(root)
+            state["state_source"] = "namespaced"
+            state["ownership_proven"] = True
+            video = Path(state["local_video_dir"])
+            video.mkdir(parents=True)
+            raw = video / "a.h264"
+            raw.write_bytes(b"abc")
+            mp4 = video / "a.mp4"
+            mp4.write_bytes(b"mp4")
+            state["remote_raw_manifest"] = [{
+                "remote_path": "/remote/videos/session-1/video/a.h264",
+                "filename": "a.h264",
+                "size_bytes": 3,
+                "sha256": hashlib.sha256(b"abc").hexdigest(),
+            }]
+            args = SimpleNamespace(
+                allow_legacy_state=False,
+                dry_run=False,
+                framerate=30,
+                keep_source_files=True,
+            )
+            with patch.object(controller, "_convert_and_validate_files", return_value={
+                "converted_mp4_files": [str(mp4)],
+                "ffprobe_results": {},
+            }), patch.object(controller, "validate_mp4_with_ffprobe", return_value={"duration_sec": 1.0}), patch.object(
+                controller, "append_event"
+            ), patch.object(controller, "_persist_state_and_manifest"), patch.object(
+                controller, "run_ssh"
+            ) as ssh:
+                controller.convert_camera(args, state)
+            self.assertEqual(state["remote_raw_cleanup_status"], "retained_by_choice")
+            self.assertIsNone(state["remote_raw_cleanup_error"])
+            self.assertTrue(state["camera_data_secured"])
+            ssh.assert_not_called()
+
+    def test_keep_source_does_not_bypass_raw_or_mp4_verification(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            state = _state(root)
+            video = Path(state["local_video_dir"])
+            video.mkdir(parents=True)
+            raw = video / "a.h264"
+            raw.write_bytes(b"bad")
+            state["remote_raw_retention_requested"] = True
+            state["remote_raw_manifest"] = [{
+                "remote_path": "/remote/videos/session-1/video/a.h264",
+                "filename": "a.h264",
+                "size_bytes": 3,
+                "sha256": hashlib.sha256(b"original").hexdigest(),
+            }]
+            result = controller.fresh_cleanup_gate(state, keep_source_files=True)
+            self.assertFalse(result["secured"])
+            self.assertEqual(state["remote_raw_cleanup_status"], "failed")
+            self.assertFalse(state["camera_data_secured"])
+
+    def test_standalone_convert_can_finish_pending_exact_cleanup(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            state = _state(root)
+            state["state_source"] = "namespaced"
+            state["ownership_proven"] = True
+            video = Path(state["local_video_dir"])
+            video.mkdir(parents=True)
+            raw = video / "a.h264"
+            raw.write_bytes(b"abc")
+            mp4 = video / "a.mp4"
+            mp4.write_bytes(b"mp4")
+            state["remote_raw_manifest"] = [{
+                "remote_path": "/remote/videos/session-1/video/a.h264",
+                "filename": "a.h264",
+                "size_bytes": 3,
+                "sha256": hashlib.sha256(b"abc").hexdigest(),
+            }]
+            args = SimpleNamespace(allow_legacy_state=False, dry_run=False, framerate=30, keep_source_files=False)
+            with patch.object(controller, "_convert_and_validate_files", return_value={
+                "converted_mp4_files": [str(mp4)],
+                "ffprobe_results": {},
+            }), patch.object(controller, "validate_mp4_with_ffprobe", return_value={"duration_sec": 1.0}), patch.object(
+                controller, "append_event"
+            ), patch.object(controller, "_persist_state_and_manifest"), patch.object(
+                controller, "run_ssh", return_value=subprocess.CompletedProcess([], 0, "", "")
+            ) as ssh:
+                controller.convert_camera(args, state)
+            self.assertEqual(state["remote_raw_cleanup_status"], "deleted")
+            self.assertTrue(state["camera_data_secured"])
+            self.assertEqual(ssh.call_count, 1)
+            self.assertIn("/remote/videos/session-1/video/a.h264", ssh.call_args.args[1])
 
     def test_core_parses_structured_controller_state(self):
         state = {"camera_data_secured": True, "camera_mp4_verified": True}

@@ -49,6 +49,8 @@ class CameraCleanupResult:
     camera_mp4_verified: Optional[bool] = None
     remote_raw_cleanup_attempted: Optional[bool] = None
     remote_raw_cleanup_completed: Optional[bool] = None
+    remote_raw_retention_requested: Optional[bool] = None
+    remote_raw_cleanup_status: Optional[str] = None
     remote_raw_cleanup_error: Optional[str] = None
     remote_raw_retained: Optional[bool] = None
     camera_data_secured: bool = False
@@ -109,13 +111,20 @@ def _fetch_arguments(camera_config: CameraConfig, local_output_root: Union[str, 
     return _base_arguments(camera_config, local_output_root)
 
 
-def _convert_arguments(camera_config: CameraConfig, local_output_root: Union[str, Path]) -> tuple[str, ...]:
-    return (
+def _convert_arguments(
+    camera_config: CameraConfig,
+    local_output_root: Union[str, Path],
+    keep_source_files: bool = False,
+) -> tuple[str, ...]:
+    arguments = (
         "--local-output-root",
         str(local_output_root),
         "--framerate",
         str(camera_config.framerate),
     )
+    if keep_source_files:
+        arguments += ("--keep-source-files",)
+    return arguments
 
 
 def _status_arguments(camera_config: CameraConfig) -> tuple[str, ...]:
@@ -251,10 +260,11 @@ def convert_camera(
     *,
     dry_run: bool = False,
     check: bool = True,
+    keep_source_files: bool = False,
 ) -> CameraCommandResult:
     return _run_camera_command(
         "convert",
-        *_convert_arguments(camera_config, local_output_root),
+        *_convert_arguments(camera_config, local_output_root, keep_source_files),
         check=check,
         dry_run=dry_run,
     )
@@ -297,6 +307,8 @@ def _cleanup_integrity_fields(*results: Optional[CameraCommandResult]) -> dict[s
         "camera_mp4_verified",
         "remote_raw_cleanup_attempted",
         "remote_raw_cleanup_completed",
+        "remote_raw_retention_requested",
+        "remote_raw_cleanup_status",
         "remote_raw_cleanup_error",
         "remote_raw_retained",
         "camera_data_secured",
@@ -366,6 +378,7 @@ def stop_and_fetch_camera(
             local_output_root,
             dry_run=dry_run,
             check=False,
+            keep_source_files=keep_source_files,
         )
         return CameraCleanupResult(
             stop_result=stop_result,

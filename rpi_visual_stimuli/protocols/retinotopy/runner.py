@@ -491,6 +491,8 @@ def _serialize_camera_cleanup_result(result: Optional[camera_core.CameraCleanupR
         "camera_mp4_verified": result.camera_mp4_verified,
         "remote_raw_cleanup_attempted": result.remote_raw_cleanup_attempted,
         "remote_raw_cleanup_completed": result.remote_raw_cleanup_completed,
+        "remote_raw_retention_requested": result.remote_raw_retention_requested,
+        "remote_raw_cleanup_status": result.remote_raw_cleanup_status,
         "remote_raw_cleanup_error": result.remote_raw_cleanup_error,
         "remote_raw_retained": result.remote_raw_retained,
         "camera_data_secured": result.camera_data_secured,
