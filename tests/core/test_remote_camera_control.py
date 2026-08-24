@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -149,7 +150,7 @@ class RemoteCameraControlTests(unittest.TestCase):
              patch.object(remote_camera_control, "_check_local_writable"), \
              patch.object(remote_camera_control, "_check_state_file_parent_writable"), \
              patch.object(remote_camera_control, "run_ssh", side_effect=ssh_result), \
-             patch.object(remote_camera_control, "load_state", side_effect=remote_camera_control.CameraControlError("none")):
+             patch.object(remote_camera_control, "load_state", side_effect=remote_camera_control.CameraStateNotFoundError("none")):
             result = remote_camera_control._run_preflight_checks(args)
         self.assertFalse(result["acquisition_running"])
         self.assertEqual(result["acquisition_lines"], [])
@@ -158,7 +159,24 @@ class RemoteCameraControlTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             state_path = Path(temp_dir) / ".rpi_visual_stimuli_camera_session.json"
             legacy_path = Path(temp_dir) / ".last_remote_camera_session.json"
-            state_path.write_text('{"session_id": "new-state"}', encoding="utf-8")
+            state_path.write_text(
+                json.dumps({
+                    "schema_version": remote_camera_control.CAMERA_STATE_SCHEMA_VERSION,
+                    "controller_repository": remote_camera_control.CONTROLLER_REPOSITORY,
+                    "protocol_name": "unknown",
+                    "mouse_id": "mouse-1",
+                    "session_id": "new-state",
+                    "camera_host": "pi@camera",
+                    "remote_video_root": "/remote",
+                    "remote_session_dir": "/remote/new-state",
+                    "remote_video_dir": "/remote/new-state/video",
+                    "remote_base_path": "/remote/new-state/video/new-state",
+                    "local_session_dir": str(Path(temp_dir) / "new-state"),
+                    "local_video_dir": str(Path(temp_dir) / "new-state" / "video"),
+                    "local_output_root": temp_dir,
+                }),
+                encoding="utf-8",
+            )
             legacy_path.write_text('{"session_id": "legacy-state"}', encoding="utf-8")
             with patch.object(remote_camera_control, "STATE_FILE", state_path), patch.object(
                 remote_camera_control, "LEGACY_STATE_FILE", legacy_path

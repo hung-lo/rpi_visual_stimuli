@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -20,6 +21,7 @@ class CameraCommandResult:
     returncode: int
     stdout: str
     stderr: str
+    state: Optional[dict[str, object]] = None
 
     @property
     def succeeded(self) -> bool:
@@ -34,6 +36,22 @@ class CameraCleanupResult:
     settle_seconds: float = 0.0
     left_running: bool = False
     cleanup_error: Optional[str] = None
+    latest_state: Optional[dict[str, object]] = None
+    camera_stop_confirmed: Optional[bool] = None
+    camera_fetch_status: Optional[str] = None
+    camera_transfer_command_completed: Optional[bool] = None
+    camera_fetch_completed: Optional[bool] = None
+    camera_raw_files_verified: Optional[bool] = None
+    camera_raw_hash_verified: Optional[bool] = None
+    camera_raw_file_count: Optional[int] = None
+    camera_conversion_completed: Optional[bool] = None
+    camera_conversion_deferred: Optional[bool] = None
+    camera_mp4_verified: Optional[bool] = None
+    remote_raw_cleanup_attempted: Optional[bool] = None
+    remote_raw_cleanup_completed: Optional[bool] = None
+    remote_raw_cleanup_error: Optional[str] = None
+    remote_raw_retained: Optional[bool] = None
+    camera_data_secured: bool = False
 
 
 def manual_stop_fetch_command(repo_root: Optional[Union[str, Path]] = None) -> str:
@@ -64,12 +82,19 @@ def _preflight_arguments(camera_config: CameraConfig, local_output_root: Union[s
     )
 
 
-def _start_arguments(camera_config: CameraConfig, local_output_root: Union[str, Path]) -> tuple[str, ...]:
-    return (
+def _start_arguments(
+    camera_config: CameraConfig,
+    local_output_root: Union[str, Path],
+    protocol_name: Optional[str] = None,
+) -> tuple[str, ...]:
+    arguments = (
         *_preflight_arguments(camera_config, local_output_root),
         "--framerate",
         str(camera_config.framerate),
     )
+    if protocol_name:
+        arguments += ("--protocol-name", protocol_name)
+    return arguments
 
 
 def _stop_arguments(camera_config: CameraConfig, local_output_root: Union[str, Path]) -> tuple[str, ...]:
@@ -112,6 +137,7 @@ def _run_camera_command(*arguments: str, check: bool = True, dry_run: bool = Fal
         returncode=result.returncode,
         stdout=result.stdout,
         stderr=result.stderr,
+        state=_parse_camera_state(result.stdout),
     )
     if check and result.returncode != 0:
         raise RuntimeError(
@@ -119,6 +145,18 @@ def _run_camera_command(*arguments: str, check: bool = True, dry_run: bool = Fal
             f"{result.stderr or result.stdout}"
         )
     return wrapped
+
+
+def _parse_camera_state(stdout: str) -> Optional[dict[str, object]]:
+    marker = "CAMERA_RESULT_JSON "
+    for line in reversed(stdout.splitlines()):
+        if line.startswith(marker):
+            try:
+                payload = json.loads(line[len(marker):])
+            except (TypeError, ValueError):
+                return None
+            return payload if isinstance(payload, dict) else None
+    return None
 
 
 def preflight_camera(
@@ -142,6 +180,7 @@ def start_camera(
     local_output_root: Union[str, Path],
     *,
     dry_run: bool = False,
+    protocol_name: Optional[str] = None,
 ) -> CameraCommandResult:
     return _run_camera_command(
         "start",
@@ -149,7 +188,7 @@ def start_camera(
         mouse_id,
         "--session-id",
         session_id,
-        *_start_arguments(camera_config, local_output_root),
+        *_start_arguments(camera_config, local_output_root, protocol_name),
         dry_run=dry_run,
     )
 
@@ -234,6 +273,48 @@ def camera_status(
     )
 
 
+def _cleanup_state(*results: Optional[CameraCommandResult]) -> Optional[dict[str, object]]:
+    for result in reversed(results):
+        if result is not None and result.state:
+            return result.state
+    return None
+
+
+def _cleanup_integrity_fields(*results: Optional[CameraCommandResult]) -> dict[str, object]:
+    state = _cleanup_state(*results)
+    if not state:
+        return {"latest_state": None}
+    keys = (
+        "camera_stop_confirmed",
+        "camera_fetch_status",
+        "camera_transfer_command_completed",
+        "camera_fetch_completed",
+        "camera_raw_files_verified",
+        "camera_raw_hash_verified",
+        "camera_raw_file_count",
+        "camera_conversion_completed",
+        "camera_conversion_deferred",
+        "camera_mp4_verified",
+        "remote_raw_cleanup_attempted",
+        "remote_raw_cleanup_completed",
+        "remote_raw_cleanup_error",
+        "remote_raw_retained",
+        "camera_data_secured",
+    )
+    fields = {"latest_state": state}
+    fields.update({key: state.get(key) for key in keys})
+    return fields
+
+
+def _archive_error(convert_result: Optional[CameraCommandResult], *results: Optional[CameraCommandResult]) -> Optional[str]:
+    if convert_result is None or not convert_result.succeeded:
+        return None
+    state = _cleanup_state(*results)
+    if state and state.get("camera_data_secured") is not True:
+        return str(state.get("remote_raw_cleanup_error") or "camera data integrity is not fully secured")
+    return None
+
+
 def stop_and_fetch_camera(
     camera_config: CameraConfig,
     local_output_root: Union[str, Path],
@@ -258,6 +339,7 @@ def stop_and_fetch_camera(
             convert_result=None,
             settle_seconds=0.0,
             cleanup_error=stop_result.stderr or stop_result.stdout or "camera stop failed",
+            **_cleanup_integrity_fields(stop_result),
         )
     if not dry_run and settle_seconds > 0:
         time.sleep(settle_seconds)
@@ -277,6 +359,7 @@ def stop_and_fetch_camera(
                 convert_result=None,
                 settle_seconds=float(settle_seconds),
                 cleanup_error=fetch_result.stderr or fetch_result.stdout or "camera fetch failed",
+                **_cleanup_integrity_fields(stop_result, fetch_result),
             )
         convert_result = convert_camera(
             camera_config,
@@ -289,7 +372,12 @@ def stop_and_fetch_camera(
             fetch_result=fetch_result,
             convert_result=convert_result,
             settle_seconds=float(settle_seconds),
-            cleanup_error=None if convert_result.succeeded else (convert_result.stderr or convert_result.stdout or "camera conversion failed"),
+            cleanup_error=(
+                convert_result.stderr or convert_result.stdout or "camera conversion failed"
+                if not convert_result.succeeded
+                else _archive_error(convert_result, stop_result, fetch_result, convert_result)
+            ),
+            **_cleanup_integrity_fields(stop_result, fetch_result, convert_result),
         )
     except Exception as exc:
         return CameraCleanupResult(
@@ -298,4 +386,5 @@ def stop_and_fetch_camera(
             convert_result=convert_result,
             settle_seconds=float(settle_seconds),
             cleanup_error=f"{type(exc).__name__}: {exc}",
+            **_cleanup_integrity_fields(stop_result, fetch_result, convert_result),
         )

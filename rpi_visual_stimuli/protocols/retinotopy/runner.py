@@ -461,6 +461,7 @@ def _serialize_camera_command_result(result: Optional[camera_core.CameraCommandR
         "returncode": result.returncode,
         "stdout": result.stdout,
         "stderr": result.stderr,
+        "state": result.state,
     }
 
 
@@ -478,6 +479,22 @@ def _serialize_camera_cleanup_result(result: Optional[camera_core.CameraCleanupR
         "conversion_succeeded": bool(result.convert_result and result.convert_result.succeeded),
         "left_running": result.left_running,
         "cleanup_error": result.cleanup_error,
+        "camera_stop_confirmed": result.camera_stop_confirmed,
+        "camera_fetch_status": result.camera_fetch_status,
+        "camera_transfer_command_completed": result.camera_transfer_command_completed,
+        "camera_fetch_completed": result.camera_fetch_completed,
+        "camera_raw_files_verified": result.camera_raw_files_verified,
+        "camera_raw_hash_verified": result.camera_raw_hash_verified,
+        "camera_raw_file_count": result.camera_raw_file_count,
+        "camera_conversion_completed": result.camera_conversion_completed,
+        "camera_conversion_deferred": result.camera_conversion_deferred,
+        "camera_mp4_verified": result.camera_mp4_verified,
+        "remote_raw_cleanup_attempted": result.remote_raw_cleanup_attempted,
+        "remote_raw_cleanup_completed": result.remote_raw_cleanup_completed,
+        "remote_raw_cleanup_error": result.remote_raw_cleanup_error,
+        "remote_raw_retained": result.remote_raw_retained,
+        "camera_data_secured": result.camera_data_secured,
+        "latest_state": result.latest_state,
         "stop_result": _serialize_camera_command_result(result.stop_result),
         "fetch_result": _serialize_camera_command_result(result.fetch_result),
         "convert_result": _serialize_camera_command_result(result.convert_result),
@@ -554,6 +571,7 @@ def run(args: argparse.Namespace) -> int:
                 system_config.camera,
                 system_config.output_root,
                 dry_run=True,
+                protocol_name=PROTOCOL_NAME,
             )
             stop_command = camera_core.stop_camera(
                 system_config.camera,
@@ -761,6 +779,7 @@ def run(args: argparse.Namespace) -> int:
                     session.session_id,
                     system_config.camera,
                     system_config.output_root,
+                    protocol_name=PROTOCOL_NAME,
                 )
                 camera_started = True
                 camera_start_verified = True
@@ -998,7 +1017,7 @@ def run(args: argparse.Namespace) -> int:
                     "succeeded": (
                         None
                         if camera_cleanup_result is None
-                        else not camera_cleanup_result.left_running and not bool(camera_cleanup_result.cleanup_error)
+                        else camera_cleanup_result.camera_data_secured is True
                     ),
                     "error": None if camera_cleanup_result is None else camera_cleanup_result.cleanup_error,
                 },
@@ -1011,13 +1030,13 @@ def run(args: argparse.Namespace) -> int:
                 "start_returned_utc": camera_start_returned_utc,
                 "start_verified": camera_start_verified,
                 "stop_requested": bool(camera_cleanup_result and camera_cleanup_result.stop_result is not None),
-                "stopped": bool(camera_cleanup_result and camera_cleanup_result.stop_result and camera_cleanup_result.stop_result.succeeded),
+                "stopped": None if camera_cleanup_result is None else camera_cleanup_result.camera_stop_confirmed,
                 "settle_seconds": None if camera_cleanup_result is None else camera_cleanup_result.settle_seconds,
                 "fetch_requested": bool(camera_cleanup_result and camera_cleanup_result.fetch_result is not None),
-                "fetched": bool(camera_cleanup_result and camera_cleanup_result.fetch_result and camera_cleanup_result.fetch_result.succeeded),
+                "fetched": None if camera_cleanup_result is None else camera_cleanup_result.camera_fetch_completed,
                 "convert_requested": bool(camera_cleanup_result and camera_cleanup_result.convert_result is not None),
                 "conversion_attempted": bool(camera_cleanup_result and camera_cleanup_result.convert_result is not None),
-                "conversion_succeeded": bool(camera_cleanup_result and camera_cleanup_result.convert_result and camera_cleanup_result.convert_result.succeeded),
+                "conversion_succeeded": None if camera_cleanup_result is None else camera_cleanup_result.camera_conversion_completed,
                 "cleanup_error": cleanup_error,
                 "left_running": camera_left_running,
                 "cleanup_result": _serialize_camera_cleanup_result(camera_cleanup_result),

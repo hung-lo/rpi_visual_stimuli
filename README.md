@@ -75,6 +75,12 @@ The camera-enabled path shows gray with a black photodiode patch before the sync
 
 After a camera-backed run, `Stop camera recording and fetch files now? [Y/n]:` defaults to yes. Enter `n` only if you intentionally want to leave the camera running for manual cleanup.
 
+Camera archival is intentionally conservative. Start verification requires the remote acquisition process, a session-owned H264 file, and measurable H264 growth. Stop reports success only after the acquisition process is confirmed gone. Fetch records an exact remote H264 manifest with byte sizes and SHA256 values, uses resumable non-destructive `rsync` (`--partial --append-verify`), and verifies every local raw file before any remote cleanup.
+
+Conversion writes `*.mp4.part`, has a bounded FFmpeg timeout, and atomically publishes the final MP4 only after strict FFprobe validation (video stream, codec, dimensions, finite positive duration, and frame rate). Existing MP4 files are validated before reuse. Local H264 files are retained. Remote deletion is exact-manifest-path-only and is authorized by a fresh raw/hash/MP4 verification immediately before cleanup; `--keep-source-files` retains verified remote raws by explicit choice and does not skip verification.
+
+Each session writes `video/video_manifest.json` with transfer, raw-integrity, conversion, FFprobe, cleanup, and `camera_data_secured` fields. Repeated `fetch` after successful cleanup is local-only and revalidates the saved manifest and MP4. Standalone `convert` also revalidates current H264 data and can finish pending cleanup safely. Unexpected EOF during `remote_camera_control.py preview` stops the preview and reports an abnormal-input error instead of treating EOF as confirmation.
+
 ## Default Protocol Durations
 
 The setup summary now reports the exact planned duration for the selected sequence before you confirm the run. Camera-enabled values below assume the default 3 minute prestim baseline and exclude camera stop/fetch/convert work after the visual protocol ends.
