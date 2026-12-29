@@ -66,6 +66,27 @@ Trial generation:
 
 The jitter sequence affects the trial plan and gray-raw set, but not the orientation stimulus cache hash.
 
+## Compare the planned timing between sessions
+
+For a compact summary on an analysis computer, pass a completed session's
+metadata JSON to [grating_timing.py](../scripts/grating_timing.py). The Pi
+runtime and rendering loop do not need any extra packages.
+
+```sh
+python -m pip install sstim==0.5.1
+python scripts/grating_timing.py metadata.json timing.ttl --base https://example.org/study/plan-1/
+```
+
+Use Python 3.10+ and a different non-identifying URL per plan. The script
+compares the requested seconds with the integer frame count divided by the
+configured refresh rate. For example, 31 frames at 60 Hz gives 0.5167 s,
+even when the request was 0.51 s. It saves the planned value, temporal
+frequency and starting phase at the grating coordinate origin as a validated
+[SSTIM](https://w3id.org/sstim) record. The profile describes the temporal
+component shared by the orientations. Keep the metadata and sequence for
+spatial parameters, trial order and ITIs. Use timing logs and measurements
+to check actual presentation.
+
 ## Validation Workflow
 
 1. Run `python3 run_drifting_gratings.py --preview-only` and inspect the per-orientation PNGs plus contact sheet.
